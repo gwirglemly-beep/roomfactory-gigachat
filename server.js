@@ -229,28 +229,29 @@ async function releaseGeneration(reserved) {
 }
 
 // ===================================================================
-// Реферальная программа: по 3 генерации приглашённому и пригласившему,
-// когда приглашённый зарегистрировался по коду, подтвердил почту и сделал первую генерацию.
+// Реферальная программа: по 1 генерации приглашённому и пригласившему,
+// когда приглашённый зарегистрировался по коду и подтвердил почту (первой
+// генерации дожидаться не нужно — бонус должен быть виден в личном кабинете
+// сразу после подтверждения почты).
 // Без сторонних сервисов и без новых персональных данных — только id пригласившего пользователя.
 // ===================================================================
-const REFERRAL_BONUS_GENERATIONS = 3;
+const REFERRAL_BONUS_GENERATIONS = 1;
 const REFERRAL_MAX_INVITES = 20;
 
 async function onGenerationSuccess(userId) {
   try {
     await pool.query('UPDATE users SET generations_completed_count = generations_completed_count + 1 WHERE id = $1', [userId]);
-    await maybeCreditReferralBonus(userId);
   } catch (e) { console.error('onGenerationSuccess error:', e); }
 }
 
 async function maybeCreditReferralBonus(userId) {
   const { rows } = await pool.query(
-    'SELECT referred_by, email_verified, referral_bonus_awarded, generations_completed_count FROM users WHERE id = $1',
+    'SELECT referred_by, email_verified, referral_bonus_awarded FROM users WHERE id = $1',
     [userId]
   );
   if (!rows.length) return;
   const u = rows[0];
-  if (!u.referred_by || !u.email_verified || u.referral_bonus_awarded || u.generations_completed_count < 1) return;
+  if (!u.referred_by || !u.email_verified || u.referral_bonus_awarded) return;
 
   const countRows = await pool.query(
     'SELECT COUNT(*)::int AS c FROM users WHERE referred_by = $1 AND referral_bonus_awarded = TRUE',
@@ -614,7 +615,7 @@ app.post('/replace-item', requireAuth, upload.single('image'), async (req, res) 
   }
 });
 
-const SUPPORT_SYSTEM_PROMPT_RU = 'Ты — дружелюбный ассистент поддержки сайта Room Factory. Room Factory — это сайт, где пользователь загружает фото своей комнаты, а ИИ создаёт варианты дизайна интерьера в выбранном стиле (скандинавский, минимализм, лофт, классика, japandi, бохо) за 30 секунд. ' +
+const SUPPORT_SYSTEM_PROMPT_RU = 'Ты — дружелюбный ассистент поддержки сайта Room Factory. Room Factory — это сайт, где пользователь загружает фото своей комнаты, а ИИ создаёт варианты дизайна интерьера в выбранном стиле (скандинавский, минимализм, лофт, классика, japandi, бохо) примерно за 1 минуту. ' +
   'Пользователь может выбрать тип комнаты, цветовую гамму, бюджет ремонта, магазин мебели (Mebbery) — после генерации сайт показывает похожую мебель из этого каталога. ' +
   'Есть тест на определение подходящего стиля (сравнение пар фото), и отдельный раздел «Стиль квартиры» (в боковом меню) — там можно загрузить фото комнаты для переделки плюс несколько фото других комнат квартиры, и ИИ подберёт дизайн, вписывающийся в общий стиль всей квартиры. ' +
   'Есть личный кабинет с историей сгенерированных дизайнов. Сейчас все основные функции сайта бесплатны. ' +
@@ -973,7 +974,8 @@ app.get('/auth/me', requireAuth, async (req, res) => {
     const { rows } = await pool.query(
       `SELECT id, email, first_name, last_name, phone, preferred_style,
               tariff, tariff_period_end, tariff_generations_limit, tariff_generations_used,
-              generations_used, topup_generations, (yookassa_payment_method_id IS NOT NULL) AS has_saved_payment_method
+              generations_used, topup_generations, (yookassa_payment_method_id IS NOT NULL) AS has_saved_payment_method,
+              (referred_by IS NOT NULL AND referral_bonus_awarded) AS referral_bonus_received
        FROM users WHERE id = $1`,
       [req.user.id]
     );
@@ -1609,10 +1611,10 @@ async function sendReengagementEmails() {
       try {
         await sendMarketingMail(
           u.email,
-          'Попробуйте создать дизайн за 30 секунд',
+          'Попробуйте создать дизайн за 1 минуту',
           'Здравствуйте!\n\n' +
           'Вы зарегистрировались на Room Factory, но ещё не пробовали создать дизайн комнаты.\n\n' +
-          'Загрузите одно фото своей комнаты — и за 30 секунд получите готовый вариант интерьера с подбором мебели из каталога: https://room-factory.ru'
+          'Загрузите одно фото своей комнаты — и примерно за 1 минуту получите готовый вариант интерьера с подбором мебели из каталога: https://room-factory.ru'
         );
         await pool.query('UPDATE users SET reengagement_sent_at = now() WHERE id = $1', [u.id]);
       } catch (e) {
