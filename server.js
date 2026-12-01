@@ -7,6 +7,7 @@ const { Pool } = require('pg');
 const aws4 = require('aws4');
 const sharp = require('sharp');
 const nodemailer = require('nodemailer');
+const XLSX = require('xlsx');
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -1566,6 +1567,46 @@ async function cleanupOldPartnerRequests() {
 }
 setInterval(cleanupOldPartnerRequests, 24 * 60 * 60 * 1000).unref();
 cleanupOldPartnerRequests();
+
+// Выгрузка заявок партнёров в Excel прямо с сервера — без прямого доступа к БД
+// снаружи. Открывается в браузере по ссылке с секретным токеном (ADMIN_EXPORT_TOKEN
+// в переменных окружения на Timeweb), сервер сам собирает актуальный .xlsx из базы.
+const ADMIN_EXPORT_TOKEN = process.env.ADMIN_EXPORT_TOKEN;
+app.get('/admin/partner-requests.xlsx', async (req, res) => {
+  if (!ADMIN_EXPORT_TOKEN) { res.status(503).send('ADMIN_EXPORT_TOKEN не задан на сервере'); return; }
+  if (req.query.token !== ADMIN_EXPORT_TOKEN) { res.status(403).send('Неверный токен'); return; }
+  try {
+    const { rows } = await pool.query(
+      'SELECT id, created_at, company, name, phone, telegram, comment, consent_at, consent_version, status FROM partner_requests ORDER BY created_at DESC'
+    );
+    const sheetRows = rows.map((r) => ({
+      'ID': r.id,
+      'Дата заявки': r.created_at ? new Date(r.created_at).toLocaleString('ru-RU') : '',
+      'Компания': r.company,
+      'Имя': r.name,
+      'Телефон': r.phone,
+      'Telegram': r.telegram || '',
+      'Комментарий': r.comment || '',
+      'Согласие от': r.consent_at ? new Date(r.consent_at).toLocaleString('ru-RU') : '',
+      'Версия согласия': r.consent_version,
+      'Статус': r.status
+    }));
+    const sheet = XLSX.utils.json_to_sheet(sheetRows);
+    sheet['!cols'] = [
+      { wch: 6 }, { wch: 18 }, { wch: 24 }, { wch: 18 }, { wch: 16 },
+      { wch: 18 }, { wch: 40 }, { wch: 18 }, { wch: 14 }, { wch: 10 }
+    ];
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, sheet, 'Заявки');
+    const buffer = XLSX.write(book, { type: 'buffer', bookType: 'xlsx' });
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', 'attachment; filename="partner-requests.xlsx"');
+    res.send(buffer);
+  } catch (err) {
+    console.error('GET /admin/partner-requests.xlsx error:', err);
+    res.status(500).send('Ошибка выгрузки');
+  }
+});
 
 app.get('/', (req, res) => res.send('Room Factory GigaChat + Gemini proxy is running'));
 
