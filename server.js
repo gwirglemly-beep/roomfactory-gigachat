@@ -228,6 +228,63 @@ async function releaseGeneration(reserved) {
   if (usageGlobal > 0) usageGlobal--;
 }
 
+// ===================================================================
+// Реферальная программа: по 3 генерации приглашённому и пригласившему,
+// когда приглашённый зарегистрировался по коду, подтвердил почту и сделал первую генерацию.
+// Без сторонних сервисов и без новых персональных данных — только id пригласившего пользователя.
+// ===================================================================
+const REFERRAL_BONUS_GENERATIONS = 3;
+const REFERRAL_MAX_INVITES = 20;
+
+async function onGenerationSuccess(userId) {
+  try {
+    await pool.query('UPDATE users SET generations_completed_count = generations_completed_count + 1 WHERE id = $1', [userId]);
+    await maybeCreditReferralBonus(userId);
+  } catch (e) { console.error('onGenerationSuccess error:', e); }
+}
+
+async function maybeCreditReferralBonus(userId) {
+  const { rows } = await pool.query(
+    'SELECT referred_by, email_verified, referral_bonus_awarded, generations_completed_count FROM users WHERE id = $1',
+    [userId]
+  );
+  if (!rows.length) return;
+  const u = rows[0];
+  if (!u.referred_by || !u.email_verified || u.referral_bonus_awarded || u.generations_completed_count < 1) return;
+
+  const countRows = await pool.query(
+    'SELECT COUNT(*)::int AS c FROM users WHERE referred_by = $1 AND referral_bonus_awarded = TRUE',
+    [u.referred_by]
+  );
+  if (countRows.rows[0].c >= REFERRAL_MAX_INVITES) return;
+
+  // Атомарно "забираем" право на начисление — если два запроса пришли одновременно, второй ничего не найдёт и выйдет.
+  const claimed = await pool.query(
+    'UPDATE users SET referral_bonus_awarded = TRUE WHERE id = $1 AND referral_bonus_awarded = FALSE RETURNING id',
+    [userId]
+  );
+  if (!claimed.rows.length) return;
+
+  await pool.query('UPDATE users SET topup_generations = topup_generations + $1 WHERE id = $2', [REFERRAL_BONUS_GENERATIONS, userId]);
+  await pool.query('UPDATE users SET topup_generations = topup_generations + $1 WHERE id = $2', [REFERRAL_BONUS_GENERATIONS, u.referred_by]);
+}
+
+async function ensureReferralCode(userId) {
+  const { rows } = await pool.query('SELECT referral_code FROM users WHERE id = $1', [userId]);
+  if (rows[0] && rows[0].referral_code) return rows[0].referral_code;
+  let code = null;
+  for (let attempt = 0; attempt < 5 && !code; attempt++) {
+    const candidate = crypto.randomBytes(3).toString('hex').toUpperCase();
+    try {
+      await pool.query('UPDATE users SET referral_code = $1 WHERE id = $2', [candidate, userId]);
+      code = candidate;
+    } catch (e) {
+      if (e.code !== '23505') throw e;
+    }
+  }
+  return code;
+}
+
 function parseUserReference(dataUrl) {
   if (typeof dataUrl !== 'string' || dataUrl.length > 4 * 1024 * 1024) return null;
   const m = dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i);
@@ -441,6 +498,7 @@ app.post('/generate', requireAuth, upload.single('image'), async (req, res) => {
     const resultFileId = await uploadImage(token, resultBuffer, 'result.jpg', mimeType);
     const furnitureList = await describeGeneratedFurniture(token, resultFileId);
 
+    await onGenerationSuccess(req.user.id);
     res.set('Content-Type', mimeType);
     res.set('X-Furniture-List', encodeURIComponent(JSON.stringify(furnitureList)));
     res.send(resultBuffer);
@@ -511,6 +569,7 @@ app.post('/generate-apartment', requireAuth, upload.fields([{ name: 'image', max
     if (matched) res.set('X-Matched-Items', matched.map(i => refOrigIndex[i]).join(','));
     res.set('X-Used-Items', refOrigIndex.join(','));
 
+    await onGenerationSuccess(req.user.id);
     res.set('Content-Type', mimeType);
     res.send(resultBuffer);
   } catch (err) {
@@ -545,6 +604,7 @@ app.post('/replace-item', requireAuth, upload.single('image'), async (req, res) 
       mainImage: { data: req.file.buffer.toString('base64'), mimetype: req.file.mimetype }
     });
     const resultBuffer = Buffer.from(relayResult.image, 'base64');
+    await onGenerationSuccess(req.user.id);
     res.set('Content-Type', relayResult.mimeType);
     res.send(resultBuffer);
   } catch (err) {
@@ -778,12 +838,31 @@ app.post('/auth/register', authRateLimit('register', 10, 15 * 60 * 1000), expres
     const existing = await pool.query('SELECT id, email_verified FROM users WHERE email = $1', [email]);
     if (existing.rows.length) { res.status(409).json({ error: 'email_taken' }); return; }
 
+    // Реферальная программа: если при переходе по ссылке в браузере сохранился код, привязываем нового
+    // пользователя к пригласившему. Самого себя пригласить так не получится — email уникален, аккаунт с таким
+    // email уже существует (проверка выше), так что код собственной же ссылки ни на что не повлияет.
+    let referredBy = null;
+    const referralCodeInput = String(req.body.referralCode || '').trim().toUpperCase().slice(0, 20);
+    if (referralCodeInput) {
+      const ref = await pool.query('SELECT id FROM users WHERE referral_code = $1', [referralCodeInput]);
+      if (ref.rows.length) referredBy = ref.rows[0].id;
+    }
+
     const passwordHash = await bcrypt.hash(password, 10);
-    const inserted = await pool.query(
-      'INSERT INTO users (email, password_hash, email_verified, marketing_consent) VALUES ($1, $2, $3, $4) RETURNING id',
-      [email, passwordHash, !REQUIRE_EMAIL_VERIFICATION, marketingConsent]
-    );
-    const userId = inserted.rows[0].id;
+    let userId = null;
+    for (let attempt = 0; attempt < 5 && !userId; attempt++) {
+      const referralCode = crypto.randomBytes(3).toString('hex').toUpperCase();
+      try {
+        const inserted = await pool.query(
+          'INSERT INTO users (email, password_hash, email_verified, marketing_consent, referral_code, referred_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+          [email, passwordHash, !REQUIRE_EMAIL_VERIFICATION, marketingConsent, referralCode, referredBy]
+        );
+        userId = inserted.rows[0].id;
+      } catch (e) {
+        if (e.code !== '23505') throw e;
+      }
+    }
+    if (!userId) { res.status(500).json({ error: 'server_error' }); return; }
 
     if (!REQUIRE_EMAIL_VERIFICATION) {
       const token = await createSession(userId);
@@ -821,6 +900,8 @@ app.post('/auth/verify-email', authRateLimit('verify-email', 10, 15 * 60 * 1000)
 
     await pool.query('UPDATE email_verification_codes SET used = TRUE WHERE id = $1', [match.rows[0].id]);
     await pool.query('UPDATE users SET email_verified = TRUE WHERE id = $1', [userId]);
+    // Если пользователь успел сгенерировать дизайн ещё до подтверждения почты — начисляем реферальный бонус сейчас.
+    await maybeCreditReferralBonus(userId);
 
     const token = await createSession(userId);
     res.json({ token, user: { id: userId, email, first_name: null, last_name: null, phone: null, preferred_style: null } });
@@ -1222,6 +1303,27 @@ app.delete('/generations/:id', requireAuth, async (req, res) => {
   }
 });
 
+// Реферальная программа: личная ссылка, число приглашённых и начисленных бонусов.
+// Код генерируется лениво при первом обращении (так старые аккаунты тоже получают код).
+app.get('/referral/me', requireAuth, async (req, res) => {
+  try {
+    const code = await ensureReferralCode(req.user.id);
+    const counts = await pool.query(
+      'SELECT COUNT(*)::int AS invited, COUNT(*) FILTER (WHERE referral_bonus_awarded)::int AS bonused FROM users WHERE referred_by = $1',
+      [req.user.id]
+    );
+    res.json({
+      code,
+      inviteUrl: 'https://room-factory.ru/?ref=' + code,
+      invitedCount: counts.rows[0].invited,
+      bonusesEarned: counts.rows[0].bonused
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
 // Избранная мебель — доступно только зарегистрированным. Храним только то, что нужно
 // для показа карточки (фото/цена/ссылка), без привязки к конкретной генерации.
 app.get('/favorites', requireAuth, async (req, res) => {
@@ -1389,6 +1491,79 @@ img.hero{width:100%;border-radius:12px;display:block;margin-bottom:20px}
     res.status(500).send('Server error');
   }
 });
+
+// ===================================================================
+// Анкета «Стать партнёром» на /business.html — заявки мебельных магазинов.
+// Своя валидация на бэке, honeypot-поле и лимит 3 заявки/час с одного IP
+// (через общий rateLimited/authRateLimit выше) — без капч и сторонних форм.
+// Письмо о заявке идёт через sendMail (Unisender HTTPS API, см. выше) —
+// Timeweb App Platform блокирует исходящий SMTP, поэтому не напрямую SMTP.
+// ===================================================================
+const PARTNER_CONSENT_VERSION = '2026-12-01';
+
+function normalizePhoneDigits(phone) {
+  return String(phone || '').replace(/\D/g, '');
+}
+
+app.post('/partner-requests', authRateLimit('partner-request', 3, 60 * 60 * 1000), express.json(), async (req, res) => {
+  try {
+    const body = req.body || {};
+    // Honeypot: невидимое для людей поле формы. Если заполнено — это бот;
+    // отвечаем "успехом", чтобы не подсказывать боту, но ничего не сохраняем.
+    if (String(body.website || '').trim()) { res.json({ ok: true }); return; }
+
+    const company = String(body.company || '').trim().slice(0, 200);
+    const name = String(body.name || '').trim().slice(0, 200);
+    const phoneDigits = normalizePhoneDigits(body.phone);
+    const telegram = String(body.telegram || '').trim().slice(0, 100);
+    const comment = String(body.comment || '').trim().slice(0, 2000);
+    const consent = body.consent === true;
+
+    if (!company || !name) { res.status(400).json({ error: 'missing_fields' }); return; }
+    if (phoneDigits.length !== 11 || !/^[78]/.test(phoneDigits)) {
+      res.status(400).json({ error: 'invalid_phone' }); return;
+    }
+    if (!consent) { res.status(400).json({ error: 'consent_required' }); return; }
+
+    const phone = '+7' + phoneDigits.slice(1);
+
+    await pool.query(
+      `INSERT INTO partner_requests (company, name, phone, telegram, comment, consent_at, consent_version, status)
+       VALUES ($1, $2, $3, $4, $5, now(), $6, 'new')`,
+      [company, name, phone, telegram || null, comment || null, PARTNER_CONSENT_VERSION]
+    );
+
+    try {
+      await sendMail(
+        'center@room-factory.ru',
+        'Новая заявка: ' + company,
+        'Компания: ' + company + '\n' +
+        'Имя: ' + name + '\n' +
+        'Телефон: ' + phone + '\n' +
+        'Telegram: ' + (telegram || '—') + '\n' +
+        'Комментарий: ' + (comment || '—')
+      );
+    } catch (e) {
+      console.error('Не удалось отправить письмо о новой заявке партнёра:', e);
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /partner-requests error:', err);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+// Автоудаление заявок партнёров старше 1 года — проверка раз в сутки.
+async function cleanupOldPartnerRequests() {
+  try {
+    await pool.query("DELETE FROM partner_requests WHERE created_at < now() - interval '1 year'");
+  } catch (e) {
+    console.error('Ошибка автоудаления старых заявок партнёров:', e);
+  }
+}
+setInterval(cleanupOldPartnerRequests, 24 * 60 * 60 * 1000).unref();
+cleanupOldPartnerRequests();
 
 app.get('/', (req, res) => res.send('Room Factory GigaChat + Gemini proxy is running'));
 
