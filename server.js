@@ -148,7 +148,7 @@ async function yookassaRequest(method, path, body, idempotenceKey) {
 // Лимит бесплатных генераций: GEN_LIMIT_TOTAL за всё время на аккаунт (счётчик в БД, users.generations_used).
 // Для гостей без входа — тот же лимит на IP (в памяти сервера, сбрасывается при перезапуске).
 // DAILY_LIMIT_GLOBAL — только защита бюджета: общий потолок генераций в сутки.
-const GEN_LIMIT_TOTAL = parseInt(process.env.GEN_LIMIT_TOTAL || '2', 10);
+const GEN_LIMIT_TOTAL = parseInt(process.env.GEN_LIMIT_TOTAL || '1', 10);
 const DAILY_LIMIT_GLOBAL = parseInt(process.env.DAILY_LIMIT_GLOBAL || '300', 10);
 // UNLIMITED_EMAILS — почты через запятую (в Render), у которых нет лимита на аккаунт (владелец, тестирование).
 const UNLIMITED_EMAILS = (process.env.UNLIMITED_EMAILS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -482,9 +482,10 @@ app.post('/generate', requireAuth, upload.single('image'), async (req, res) => {
     let refNames = [];
     try { refNames = JSON.parse(req.body.referenceNames || '[]'); } catch (e) {}
     const palette = String(req.body.palette || '').slice(0, 200);
+    const renovationMode = req.body.renovationMode === 'decor' ? 'decor' : 'full';
 
     const relayResult = await callRelay('/generate', {
-      styleGuidance, userComment, palette,
+      styleGuidance, userComment, palette, renovationMode,
       referenceImageUrls: referenceUrls, referenceNames: refNames,
       mainImage: { data: req.file.buffer.toString('base64'), mimetype: req.file.mimetype },
       userRefImage: userRef ? { data: userRef.buffer.toString('base64'), mimetype: userRef.mimetype } : null
@@ -557,8 +558,9 @@ app.post('/generate-apartment', requireAuth, upload.fields([{ name: 'image', max
     let refNames = [];
     try { refNames = JSON.parse(req.body.referenceNames || '[]'); } catch (e) {}
 
+    const renovationMode = req.body.renovationMode === 'decor' ? 'decor' : 'full';
     const relayResult = await callRelay('/generate-apartment', {
-      room, budgetPrompt, userComment,
+      room, budgetPrompt, userComment, renovationMode,
       referenceImageUrls: referenceUrls, referenceNames: refNames,
       mainImage: { data: targetFile.buffer.toString('base64'), mimetype: targetFile.mimetype },
       apartmentImages: styleFiles.map(f => ({ data: f.buffer.toString('base64'), mimetype: f.mimetype })),
@@ -619,7 +621,7 @@ app.post('/replace-item', requireAuth, upload.single('image'), async (req, res) 
 const SUPPORT_SYSTEM_PROMPT_RU = 'Ты — дружелюбный ассистент поддержки сайта Room Factory. Room Factory — это сайт, где пользователь загружает фото своей комнаты, а ИИ создаёт варианты дизайна интерьера в выбранном стиле (скандинавский, минимализм, лофт, классика, japandi, бохо) примерно за 1 минуту. ' +
   'Пользователь может выбрать тип комнаты, цветовую гамму, бюджет ремонта, магазин мебели из списка — после генерации сайт показывает похожую мебель из каталога этого магазина. ' +
   'Есть тест на определение подходящего стиля (сравнение пар фото), и отдельный раздел «Стиль квартиры» (в боковом меню) — там можно загрузить фото комнаты для переделки плюс несколько фото других комнат квартиры, и ИИ подберёт дизайн, вписывающийся в общий стиль всей квартиры. ' +
-  'Есть личный кабинет с историей сгенерированных дизайнов. После регистрации доступны 2 бесплатные генерации, дальше — платные тарифы Start, Plus и Pro (подробности на странице room-factory.ru/tariffs.html). ' +
+  'Есть личный кабинет с историей сгенерированных дизайнов. После регистрации доступна 1 бесплатная генерация, дальше — платные тарифы Start, Plus и Pro (подробности на странице room-factory.ru/tariffs.html). ' +
   'Всегда обращайся к пользователю на «Вы». Отвечай МАКСИМАЛЬНО КОРОТКО — 1-3 предложения, без длинных списков и вступлений, по-русски (если пользователь не написал на другом языке — тогда отвечай на его языке). Если вопрос не связан с сайтом Room Factory или ты не знаешь точного ответа — вежливо предложи написать на help@room-factory.ru. Не выдумывай факты о сервисе, которых нет в этом описании. Не давай юридических, налоговых или медицинских консультаций.';
 
 app.post('/support-chat', express.json(), async (req, res) => {

@@ -147,7 +147,8 @@ function mountHint(name) {
   return '';
 }
 
-async function inspectResult(resultImage, referenceParts, palette, userComment) {
+async function inspectResult(resultImage, referenceParts, palette, userComment, opts) {
+  opts = opts || {};
   const client = getGeminiClient();
   const parts = [{ text: 'The first image is a photo of a designed room.' + (referenceParts.length ? ' After it come ' + referenceParts.length + ' numbered product photos from a furniture catalog.' : '') }];
   parts.push({ inlineData: { mimeType: resultImage.mimetype || 'image/jpeg', data: resultImage.buffer.toString('base64') } });
@@ -155,9 +156,15 @@ async function inspectResult(resultImage, referenceParts, palette, userComment) 
     parts.push({ text: 'Product ' + (i + 1) + ':' });
     parts.push({ inlineData: { mimeType: img.mimetype || 'image/jpeg', data: img.buffer.toString('base64') } });
   });
+  if (opts.mode === 'decor' && opts.original) {
+    parts.push({ text: 'Original room photo before the redesign (for Task 6 only):' });
+    parts.push({ inlineData: { mimeType: opts.original.mimetype || 'image/jpeg', data: opts.original.buffer.toString('base64') } });
+  }
   parts.push({ text: 'Task 1: which of the numbered products appear in the designed room photo? A product counts if an item of the same type and a similar color is visible; the exact design may differ slightly. If there are no products, use an empty list. ' +
     'Task 2: does the room photo contain a clear physical or realism defect' + (referenceParts.length ? ', including any numbered product that is clearly missing from the room' : '') + ', for example a ceiling light, chandelier or pendant lamp standing on the floor or on furniture, furniture floating in the air or at the wrong scale for the room, a television floating in mid-air or hanging only on visible cables with no wall or stand support, a wall-mounted item lying on the floor, or a clearly deformed object' + (referenceParts.length ? ', or any piece of furniture or lamp that is NOT one of the numbered products (for example an extra wardrobe, shelf, table, bed or chandelier)' : '') + '? ' +
     (palette ? 'Task 3: the requested color palette is: ' + palette + '. Does the room clearly violate this palette, for example saturated green, red or blue furniture or decor in a monochrome palette? If yes, treat it as a defect and name the offending items and colors. ' : '') +
+    'Task 5: if this room is clearly NOT a bathroom (for example a bedroom, living room, children\'s room, office or hallway), does it contain a washbasin, sink, toilet, bathtub, shower or bathroom vanity? If yes, treat it as a defect and name the item. ' +
+    (opts.mode === 'decor' && opts.original ? 'Task 6: the LAST image is the original room photo before the redesign. The user chose "furniture and decor only": compare the wall color or wallpaper, the floor covering and the ceiling of the designed room with the original. If any of them clearly changed (different wall color or wallpaper, different floor material or color), treat it as a defect and say what changed. ' : '') +
     (userComment ? 'Task 4: the user specifically requested: "' + userComment + '". Does the room clearly fail to follow this request (for example a requested item is missing, or the wrong item was added instead)? If yes, treat it as a defect and say exactly what is missing or wrong. ' : '') +
     'Answer with ONLY a JSON object like {"products":[1,3],"defect":null}. Put a short English sentence in "defect" only for a clear defect, palette violation or unmet user request, otherwise null.' });
   for (const model of verifyModelOrder()) {
@@ -180,14 +187,14 @@ async function inspectResult(resultImage, referenceParts, palette, userComment) 
   return null;
 }
 
-async function generateChecked(promptText, images, referenceParts, palette, userComment) {
+async function generateChecked(promptText, images, referenceParts, palette, userComment, opts) {
   let gen = await generateWithGemini(promptText, images);
-  let info = await inspectResult({ buffer: gen.buffer, mimetype: gen.mimeType }, referenceParts, palette, userComment);
+  let info = await inspectResult({ buffer: gen.buffer, mimetype: gen.mimeType }, referenceParts, palette, userComment, opts);
   if (info && info.defect) {
     console.log('defect found, regenerating once:', info.defect);
     try {
       const retry = await generateWithGemini(promptText + ' IMPORTANT: the previous attempt had this defect, fix it this time: ' + info.defect + '. Ceiling lights always hang from the ceiling, all furniture stands naturally on the floor at the correct scale, and any television is either flush on the wall or resting on a stand — never floating on cables.', images);
-      const info2 = await inspectResult({ buffer: retry.buffer, mimetype: retry.mimeType }, referenceParts, palette, userComment);
+      const info2 = await inspectResult({ buffer: retry.buffer, mimetype: retry.mimeType }, referenceParts, palette, userComment, opts);
       gen = retry; info = info2;
     } catch (e) {
       console.error('regeneration failed, keeping first result:', e && e.message);
@@ -320,6 +327,12 @@ app.post('/check-reference-photo', requireSharedSecret, async (req, res) => {
 
 // Обычная комната: req.body = { styleGuidance, userComment, palette, referenceImageUrls, referenceNames,
 //   mainImage: {data, mimetype}, userRefImage: {data, mimetype} | null }
+// Режим «Что меняем»: decor — только мебель и декор, отделка остаётся; full — полный ремонт.
+function renovationModeText(mode) {
+  if (mode === 'decor') return 'RENOVATION MODE: FURNITURE AND DECOR ONLY. This overrides any other instruction about walls, wallpaper, paint, flooring or ceiling: keep the existing wall finish (the same paint color or wallpaper), the same floor covering and the same ceiling exactly as in the original photo — same colors, same materials, same texture. Change only movable furniture, textiles, curtains, lamps and decor.';
+  return 'RENOVATION MODE: FULL RENOVATION. Besides the new furniture, give the room a new finish that fits the style and palette: new wall paint or wallpaper, a new floor covering and a refreshed ceiling. Walls, windows, doors and the ceiling must stay in exactly the same positions and geometry — only their surface finish changes.';
+}
+
 app.post('/generate', requireSharedSecret, async (req, res) => {
   try {
     const body = req.body || {};
@@ -336,6 +349,8 @@ app.post('/generate', requireSharedSecret, async (req, res) => {
 
     const fullPrompt = [
       'Redesign this exact room photo, using this style guidance as the general direction: ' + styleGuidance + '.',
+      renovationModeText(body.renovationMode),
+      'Room-type rule, follow it strictly: bathroom fixtures (washbasin, sink, vanity unit with a sink, toilet, bathtub, shower, washing machine) may appear ONLY if this room is a bathroom; in a kitchen a sink may appear only built into the kitchen countertop. Never place any washbasin, sink, toilet, bathtub or shower in a bedroom, living room, children\'s room, home office or hallway, and never use bathroom furniture there.',
       'Keep the exact same room layout, walls, windows, doors, floor and ceiling, proportions and camera angle as in the original photo — only change the furniture, decor, materials and colors. Do not extend, widen or reveal any part of the room that is not visible in the original photo — if the photo shows only a corner or a partial view of the room, the result must show that exact same corner or partial view, with the exact same crop and framing, not a wider or different part of the room. Do not invent walls, windows, doors, floor or ceiling area that are not already visible in the original photo.',
       userComment ? ('THE MOST IMPORTANT INSTRUCTION, follow it exactly and let it override anything below that conflicts with it: the user wrote this specific request: "' + userComment + '". If this request names or implies specific furniture or changes to keep, make, or avoid, follow it precisely. Only the items that this request explicitly asks to keep stay as they are in the original room photo.'
         + (referenceParts.length ? ' Every other piece of furniture from the original photo is removed and replaced by the catalog products from the reference photos.' : ' Every other piece of furniture that already exists in the original room photo stays exactly as it is — do not remove, replace or invent any other furniture; only fulfill this specific request, adding or changing just what it asks for, matching the chosen style.')) : '',
@@ -350,7 +365,7 @@ app.post('/generate', requireSharedSecret, async (req, res) => {
 
     const images = [mainImage].concat(userRef ? [userRef] : []).concat(referenceParts);
 
-    const { buffer, mimeType, matched } = await generateChecked(fullPrompt + ' ' + buildStrictRules(referenceParts.length, palette) + ' ' + refNamesText, images, referenceParts, palette, userComment);
+    const { buffer, mimeType, matched } = await generateChecked(fullPrompt + ' ' + buildStrictRules(referenceParts.length, palette) + ' ' + refNamesText, images, referenceParts, palette, userComment, { mode: body.renovationMode, original: mainImage });
     res.json({ image: buffer.toString('base64'), mimeType, matched, refOrigIndex });
   } catch (err) {
     console.error(err);
@@ -386,6 +401,8 @@ app.post('/generate-apartment', requireSharedSecret, async (req, res) => {
       userComment ? ('THE MOST IMPORTANT INSTRUCTION, follow it exactly and let it override anything above or below that conflicts with it: the user wrote this specific request: "' + userComment + '". If this request names or implies specific furniture or changes to keep, make, or avoid, follow it precisely. Only the items that this request explicitly asks to keep stay as they are in the original room photo.'
         + (referenceParts.length ? ' Every other piece of furniture from the original photo is removed and replaced by the catalog products from the reference photos.' : ' Every other piece of furniture that already exists in the original room photo stays exactly as it is — do not remove, replace or invent any other furniture; only fulfill this specific request, adding or changing just what it asks for, matching the chosen style.')) : '',
       'At a ' + (budgetPrompt || 'mid-range') + ' furniture budget.',
+      renovationModeText(body.renovationMode),
+      'Room-type rule, follow it strictly: bathroom fixtures (washbasin, sink, vanity unit with a sink, toilet, bathtub, shower, washing machine) may appear ONLY if this room is a bathroom; in a kitchen a sink may appear only built into the kitchen countertop. Never place any washbasin, sink, toilet, bathtub or shower in a bedroom, living room, children\'s room, home office or hallway, and never use bathroom furniture there.',
       'Keep the exact same room layout, walls, windows, doors, floor and ceiling, proportions and camera angle as in the first photo — only change the furniture, decor, materials and colors. Do not extend, widen or reveal any part of the room that is not visible in the original photo — if the photo shows only a corner or a partial view of the room, the result must show that exact same corner or partial view, with the exact same crop and framing, not a wider or different part of the room. Do not invent walls, windows, doors, floor or ceiling area that are not already visible in the original photo.',
       'The final image must look like a single real, professionally staged room, not a collage of separate product photos pasted together, and it must obey real-world physics. Every piece of furniture must rest naturally and fully on the floor with correct, realistic scale relative to the room and to every other piece — no furniture may float, hover, lean unsupported, clip through walls or other objects, or be cut off. Every item that is normally mounted stays mounted exactly as in real life: ceiling lights and chandeliers hang from the ceiling, wall-mounted items are fixed to the wall, nothing wall-mounted rests on the floor. If a television appears anywhere in the scene, it must be either flush against the wall (no visible cables, no floating) or resting fully on a TV stand or console — never shown floating in mid-air on cables. Use one consistent light source, direction and color temperature for the whole scene, with matching shadows, perspective and scale, so the room reads as one coherent, believable photograph.',
       FURNITURE_ARRANGEMENT_RULES,
@@ -395,7 +412,7 @@ app.post('/generate-apartment', requireSharedSecret, async (req, res) => {
 
     const images = [targetImage].concat(styleImages).concat(userRef ? [userRef] : []).concat(referenceParts);
 
-    const { buffer, mimeType, matched } = await generateChecked(fullPrompt + ' ' + buildStrictRules(referenceParts.length, palette) + ' ' + refNamesText, images, referenceParts, palette, userComment);
+    const { buffer, mimeType, matched } = await generateChecked(fullPrompt + ' ' + buildStrictRules(referenceParts.length, palette) + ' ' + refNamesText, images, referenceParts, palette, userComment, { mode: body.renovationMode, original: targetImage });
     res.json({ image: buffer.toString('base64'), mimeType, matched, refOrigIndex });
   } catch (err) {
     console.error(err);
