@@ -113,6 +113,12 @@ const TOPUP_PLANS = {
   topup: { amount: 349, generations: 10, label: 'Докупка генераций' }
 };
 
+// Промокоды: КОД (заглавными) → скидка в процентах. Цена округляется до целых рублей.
+// Скидка действует на тот платёж, при котором введён код; автопродление идёт по полной цене.
+const PROMO_CODES = { 'ШМИТКОШИ': 5, 'SHMITKOSHI': 5 };
+function normalizePromo(raw) { return String(raw || '').trim().toUpperCase().slice(0, 40); }
+function promoPercent(code) { return Object.prototype.hasOwnProperty.call(PROMO_CODES, code) ? PROMO_CODES[code] : 0; }
+
 // Кассовый чек (обязателен по 54-ФЗ) — отправляется покупателю на email через фискализацию ЮKassa.
 // vat_code: 1 — "без НДС" (УСН у ИП). Если в будущем появится НДС — поменять здесь.
 function buildReceipt(email, plan) {
@@ -1066,6 +1072,12 @@ app.post('/auth/reset-password', authRateLimit('reset-password', 10, 15 * 60 * 1
 // Оплата тарифов и докупки генераций (ЮKassa)
 // ===================================================================
 
+app.post('/payments/promo', authRateLimit('promo', 20, 15 * 60 * 1000), express.json(), (req, res) => {
+  const percent = promoPercent(normalizePromo(req.body && req.body.promo));
+  if (!percent) { res.status(404).json({ error: 'invalid_promo' }); return; }
+  res.json({ percent });
+});
+
 app.post('/payments/create', requireAuth, express.json(), async (req, res) => {
   try {
     const planKey = String(req.body.plan || '');
@@ -1073,20 +1085,25 @@ app.post('/payments/create', requireAuth, express.json(), async (req, res) => {
     const plan = isTopup ? TOPUP_PLANS[planKey] : TARIFF_PLANS[planKey];
     if (!plan) { res.status(400).json({ error: 'invalid_plan' }); return; }
 
+    const promo = normalizePromo(req.body.promo);
+    const percent = promoPercent(promo);
+    if (promo && !percent) { res.status(400).json({ error: 'invalid_promo' }); return; }
+    const amount = percent ? Math.round(plan.amount * (100 - percent) / 100) : plan.amount;
+
     const idempotenceKey = crypto.randomUUID();
     const payment = await yookassaRequest('POST', '/payments', {
-      amount: { value: plan.amount.toFixed(2), currency: 'RUB' },
+      amount: { value: amount.toFixed(2), currency: 'RUB' },
       capture: true,
       confirmation: { type: 'redirect', return_url: YOOKASSA_RETURN_URL },
       save_payment_method: !isTopup && YOOKASSA_RECURRING_ENABLED,
-      description: 'Room Factory — ' + plan.label,
-      metadata: { userId: String(req.user.id), plan: planKey },
-      receipt: buildReceipt(req.user.email, plan)
+      description: 'Room Factory — ' + plan.label + (percent ? ' (промокод ' + promo + ')' : ''),
+      metadata: { userId: String(req.user.id), plan: planKey, promo: percent ? promo : '' },
+      receipt: buildReceipt(req.user.email, { ...plan, amount })
     }, idempotenceKey);
 
     await pool.query(
       'INSERT INTO payments (user_id, yookassa_payment_id, tariff, amount, status) VALUES ($1, $2, $3, $4, $5)',
-      [req.user.id, payment.id, planKey, plan.amount, payment.status]
+      [req.user.id, payment.id, planKey, amount, payment.status]
     );
 
     res.json({ confirmationUrl: payment.confirmation && payment.confirmation.confirmation_url });
