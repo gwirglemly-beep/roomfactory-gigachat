@@ -191,18 +191,12 @@ async function inspectResult(resultImage, referenceParts, palette, userComment, 
 }
 
 async function generateChecked(promptText, images, referenceParts, palette, userComment, opts) {
-  let gen = await generateWithGemini(promptText, images);
-  let info = await inspectResult({ buffer: gen.buffer, mimetype: gen.mimeType }, referenceParts, palette, userComment, opts);
-  if (info && info.defect) {
-    console.log('defect found, regenerating once:', info.defect);
-    try {
-      const retry = await generateWithGemini(promptText + ' IMPORTANT: the previous attempt had this defect, fix it this time: ' + info.defect + '. Keep every window, door, wall and the camera angle exactly as in the original photo. Ceiling lights always hang from the ceiling, all furniture stands naturally on the floor at the correct scale, and any television is either flush on the wall or resting on a stand — never floating on cables.', images);
-      const info2 = await inspectResult({ buffer: retry.buffer, mimetype: retry.mimeType }, referenceParts, palette, userComment, opts);
-      gen = retry; info = info2;
-    } catch (e) {
-      console.error('regeneration failed, keeping first result:', e && e.message);
-    }
-  }
+  // Одна генерация, без повторов: проверка нужна только чтобы узнать, какие товары реально нарисованы
+  // (для списка мебели под картинкой). Если она нашла брак — просто пишем в лог, заново не генерируем.
+  const gen = await generateWithGemini(promptText, images);
+  let info = null;
+  try { info = await inspectResult({ buffer: gen.buffer, mimetype: gen.mimeType }, referenceParts, palette, userComment, opts); } catch (e) { console.error('inspect failed:', e && e.message); }
+  if (info && info.defect) console.log('defect noticed (no regeneration):', info.defect);
   return { buffer: gen.buffer, mimeType: gen.mimeType, matched: info ? info.matched : null };
 }
 
